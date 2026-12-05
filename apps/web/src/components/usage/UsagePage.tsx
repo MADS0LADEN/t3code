@@ -50,7 +50,6 @@ import {
   formatDayShort,
   formatPercent,
   formatTokens,
-  formatUsd,
   makeWindow,
 } from "@t3tools/shared/usageFormat";
 import { formatUsageContractMismatch, usageSourceMessages } from "@t3tools/shared/usageFormatCopy";
@@ -81,6 +80,8 @@ import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog
 import { UsageLimitsSection } from "./UsageLimits";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
+import { UsageCurrencySelect } from "./UsageCurrencySelect";
+import { useUsageCurrency } from "./usageCurrency";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
 import { UsageShareBar } from "./UsageShareBar";
 import {
@@ -105,7 +106,7 @@ import {
 } from "./usageProviders";
 import {
   readUsagePagePreferences,
-  saveUsagePagePreferences,
+  updateUsagePagePreferences,
   type UsagePagePreferences,
 } from "./usagePagePreferences";
 
@@ -246,9 +247,7 @@ export function UsagePage() {
   );
 
   const updatePreferences = (patch: Partial<UsagePagePreferences>) => {
-    const nextPreferences = { ...preferences, ...patch };
-    setPreferences(nextPreferences);
-    saveUsagePagePreferences(nextPreferences);
+    setPreferences(updateUsagePagePreferences(patch));
   };
   const selectWindow = (days: number) => {
     if (!isUsageWindowDays(days)) return;
@@ -450,6 +449,7 @@ export function UsagePage() {
             </Toggle>
           ))}
         </ToggleGroup>
+        {showingLimits ? null : <UsageCurrencySelect />}
         <Button
           onClick={refreshWindow}
           aria-label={showingLimits ? gt`Refresh limits` : gt`Refresh usage`}
@@ -507,6 +507,7 @@ export function UsagePage() {
             ))}
           </SelectPopup>
         </Select>
+        {showingLimits ? null : <UsageCurrencySelect />}
         <Button
           onClick={refreshWindow}
           aria-label={showingLimits ? gt`Refresh limits` : gt`Refresh usage`}
@@ -640,6 +641,7 @@ function UsageOverview({
   const gt = useGT();
   const locale = useLocale();
   const m = useMessages();
+  const currency = useUsageCurrency();
   const [breakdown, setBreakdown] = useState<"model" | "time">("model");
   const shownHourly = shownWindow.resolution === "hour";
   const loading = usageLoading(showingKept, selectedEnvironments, refreshingUsage, hiddenProviders);
@@ -698,7 +700,7 @@ function UsageOverview({
               )}
             >
               {metric === "cost"
-                ? formatUsd(merged.costUsd, locale)
+                ? currency.format(merged.costUsd)
                 : formatTokens(merged.totalTokens)}
             </p>
             <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
@@ -787,7 +789,7 @@ function UsageOverview({
                     {awaitingData
                       ? "-"
                       : metric === "cost"
-                        ? formatUsd(totals?.costUsd ?? 0, locale)
+                        ? currency.format(totals?.costUsd ?? 0)
                         : formatTokens(totals?.totalTokens ?? 0)}
                   </dd>
                 </dl>
@@ -806,7 +808,7 @@ function UsageOverview({
                           other: "tokens",
                         },
                       )}`
-                    : gt`${{ share: formatPercent(share, undefined, locale) }} of tokens · ${{ cost: formatUsd(totals?.costUsd ?? 0, locale) }}`}
+                    : gt`${{ share: formatPercent(share, undefined, locale) }} of tokens · ${{ cost: currency.format(totals?.costUsd ?? 0) }}`}
                 </p>
               </div>
             );
@@ -867,7 +869,7 @@ function UsageOverview({
           <Metric
             loading={loadingPartial}
             label={gt`Cache savings`}
-            value={formatUsd(merged.costQuality.cacheSavingsUsd, locale)}
+            value={currency.format(merged.costQuality.cacheSavingsUsd)}
           />
         </dl>
       </section>
@@ -887,13 +889,13 @@ function UsageOverview({
               <UsageShareBar
                 label={gt`Cost by type`}
                 segments={costTypeSegments(merged.categoryCost)}
-                format={(value: number) => formatUsd(value, locale)}
+                format={currency.format}
               />
               {merged.speedCost.fast + merged.speedCost.ultrafast > 0 ? (
                 <UsageShareBar
                   label={gt`Cost by speed`}
                   segments={speedCostSegments(merged.speedCost)}
-                  format={(value: number) => formatUsd(value, locale)}
+                  format={currency.format}
                   aside={<SpeedPremium premiumUsd={merged.speedCost.premium} />}
                 />
               ) : null}
@@ -998,7 +1000,7 @@ function UsageOverview({
                             <T>Unpriced</T>
                           </span>
                         ) : (
-                          formatUsd(model.costUsd, locale)
+                          currency.format(model.costUsd)
                         )}
                       </td>
                       <td className={cn("hidden py-2.5 pl-6 sm:table-cell", rowFigures)}>
@@ -1075,7 +1077,7 @@ function UsageOverview({
                             figureClass(loadingProviders.has(provider)),
                           )}
                         >
-                          {formatUsd(period.byProvider.get(provider)?.costUsd ?? 0, locale)}
+                          {currency.format(period.byProvider.get(provider)?.costUsd ?? 0)}
                         </td>
                       ))}
                       <td
@@ -1084,7 +1086,7 @@ function UsageOverview({
                           figureClass(loadingPartial),
                         )}
                       >
-                        {formatUsd(period.costUsd, locale)}
+                        {currency.format(period.costUsd)}
                       </td>
                       <td
                         className={cn(

@@ -1,5 +1,5 @@
 import { T, useGT, useLocale, Var, plural, part } from "gt-react";
-import { formatPercent, formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
+import { formatPercent, formatTokens } from "@t3tools/shared/usageFormat";
 import { isModelCostUnknown, type ModelTotals } from "@t3tools/shared/usageMerge";
 
 import { mergeAnsweredUsage, type EnvironmentUsageStatus } from "../../state/usage";
@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { UsageProviderChart, type UsageChartMetric } from "./UsageProviderChart";
+import { useUsageCurrency } from "./usageCurrency";
 import { UsageShareBar } from "./UsageShareBar";
 import {
   cacheHitRate,
@@ -51,6 +52,7 @@ export function UsageModelDialog({
 }) {
   const gt = useGT();
   const locale = useLocale();
+  const currency = useUsageCurrency();
   const usage = mergeAnsweredUsage(
     environments,
     (bucket) => bucket.provider === model.provider && bucket.model === model.model,
@@ -61,9 +63,9 @@ export function UsageModelDialog({
   const hitRate = cacheHitRate(model);
   const perMillion = costPerMillionTokens(model);
   const stats = [
-    { label: gt`Cost`, value: costUnknown ? gt`Unpriced` : formatUsd(model.costUsd, locale) },
+    { label: gt`Cost`, value: costUnknown ? gt`Unpriced` : currency.format(model.costUsd) },
     { label: gt`Tokens`, value: formatTokens(model.totalTokens) },
-    perMillion === null ? null : { label: gt`Per 1M tokens`, value: formatUsd(perMillion, locale) },
+    perMillion === null ? null : { label: gt`Per 1M tokens`, value: currency.format(perMillion) },
     hitRate === null
       ? null
       : { label: gt`Cache hit`, value: formatPercent(hitRate, undefined, locale) },
@@ -123,7 +125,7 @@ export function UsageModelDialog({
                 <UsageShareBar
                   label={gt`Cost by type`}
                   segments={costTypeSegments(usage.categoryCost)}
-                  format={(value: number) => formatUsd(value, locale)}
+                  format={currency.format}
                 />
               )}
               <UsageShareBar
@@ -135,7 +137,7 @@ export function UsageModelDialog({
                 <UsageShareBar
                   label={gt`Cost by speed`}
                   segments={speedCostSegments(usage.speedCost)}
-                  format={(value: number) => formatUsd(value, locale)}
+                  format={currency.format}
                   aside={<SpeedPremium premiumUsd={usage.speedCost.premium} />}
                 />
               ) : null}
@@ -164,13 +166,13 @@ export function UsageModelDialog({
 }
 
 export function SpeedPremium({ premiumUsd }: { readonly premiumUsd: number }) {
-  const locale = useLocale();
+  const currency = useUsageCurrency();
   return (
     <span className="text-xs text-muted-foreground">
       <T>
         Premium{" "}
         <span className="text-foreground tabular-nums">
-          <Var>{formatUsd(premiumUsd, locale)}</Var>
+          <Var>{currency.format(premiumUsd)}</Var>
         </span>
       </T>
     </span>
