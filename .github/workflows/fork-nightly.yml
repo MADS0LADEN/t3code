@@ -387,12 +387,9 @@ jobs:
             --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" \
             --executable "$RUNNER_TEMP/squashfs-root/t3code"
 
-      # The tag names the commit this job built; it is not a branch head. A
-      # forced rebuild replaces an earlier tag for the same upstream tag.
-      - name: Push the patched commit as the nightly tag
-        shell: bash
-        run: git push --force origin "HEAD:refs/tags/${TAG}"
-
+      # The release tag points at this workflow's own commit on fork-ci, not at
+      # the built commit: GITHUB_TOKEN may not push commits that change upstream
+      # workflow files. The notes name the exact commit that was built.
       - name: Publish the prerelease
         shell: bash
         env:
@@ -417,7 +414,7 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$title" --notes-file "$notes" --prerelease --latest=false
           else
-            gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease --latest=false
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes" --prerelease --latest=false
           fi
 
           assets=("$APPIMAGE" "$MANIFEST")
