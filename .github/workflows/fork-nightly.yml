@@ -1,0 +1,443 @@
+name: Fork nightly
+
+# Personal fork nightlies: upstream's newest nightly tag rebuilt with the
+# personal patch branch on top, published as a prerelease in this fork. The
+# desktop app built here bakes app-update.yml with owner/repo = this fork,
+# channel nightly, releaseType prerelease, so its update button reads these.
+#
+# This file lives on the fork's orphan `fork-ci` default branch, which carries
+# no upstream source, so nothing here may assume the workflow's own checkout is
+# the app: the build job fetches upstream's tag and the patch branch itself.
+# Only GitHub-hosted runners are assumed. Upstream's composite actions are used
+# from the checked-out upstream tree, after it is checked out.
+
+on:
+  schedule:
+    # Upstream cuts nightlies at :08 and :38, so an hourly fork run at :17 sees
+    # one of them. Off minute zero, when GitHub scheduled jobs are busiest.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild a nightly this fork already published
+        type: boolean
+        default: false
+      upstream_tag:
+        description: Upstream nightly tag to rebuild (empty builds the newest)
+        required: false
+        type: string
+
+# Two runs must never tag or publish at once; a running one is never canceled.
+concurrency:
+  group: fork-nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM_REPOSITORY: pingdotgg/t3code
+  UPSTREAM_URL: https://github.com/pingdotgg/t3code
+  # Upstream cuts nightlies as v0.1.14-nightly.20261205.5772.
+  NIGHTLY_TAG_PATTERN: '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$'
+  # The branch whose commits ride on top of upstream; a repository variable
+  # overrides it. The default is only a starting point for a fresh fork.
+  PATCH_BRANCH: ${{ vars.PATCH_BRANCH || 'feat/usage-currency' }}
+  # Patch branches carry a handful of commits. A larger count means the branch
+  # is based on history upstream never had, so its whole ancestry looks like
+  # patches; the build fails instead of replaying thousands of commits.
+  MAX_PATCH_COMMITS: 50
+  # Bakes owner/repo = this fork into the AppImage's app-update.yml, so the
+  # shipped update button follows this fork's releases and keeps the patches.
+  T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+
+jobs:
+  resolve:
+    name: Resolve the upstream nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.nightly.outputs.tag }}
+      version: ${{ steps.nightly.outputs.version }}
+      build: ${{ steps.nightly.outputs.build }}
+    steps:
+      - name: Pick the newest upstream nightly
+        id: nightly
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          tag="${REQUESTED_TAG:-}"
+          if [[ -n "$tag" ]]; then
+            if [[ ! "$tag" =~ $NIGHTLY_TAG_PATTERN ]]; then
+              echo "::error::'$tag' is not an upstream nightly tag."
+              exit 1
+            fi
+            if ! gh release view "$tag" -R "$UPSTREAM_REPOSITORY" >/dev/null; then
+              echo "::error::Upstream has no release '$tag'."
+              exit 1
+            fi
+          else
+            # Newest first by publish date, then the first nightly tag. Other
+            # channels' tags (android, previews, stables) sort between them.
+            while IFS= read -r candidate; do
+              if [[ "$candidate" =~ $NIGHTLY_TAG_PATTERN ]]; then
+                tag="$candidate"
+                break
+              fi
+            done < <(gh release list -R "$UPSTREAM_REPOSITORY" --exclude-drafts --limit 30 \
+              --json tagName,publishedAt --jq 'sort_by(.publishedAt) | reverse | .[].tagName')
+
+            if [[ -z "$tag" ]]; then
+              # Drafts are excluded above, so this means no upstream nightly has
+              # been published recently; the next tick asks again.
+              echo "::notice::No upstream nightly among the 30 newest releases; nothing to build."
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$FORCE" != "true" ]] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::$GITHUB_REPOSITORY already publishes $tag; nothing to do. Dispatch with force to rebuild it."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and publish
+    needs: [resolve]
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    # A cold install plus the bundle, two Rust helpers, and electron-builder.
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      # The patches are cherry-picked by hand below, so the run needs the patch
+      # branch's own history rather than just its tip.
+      - name: Check out the patch branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+          # The vendored .repos tree is gitlinks no fork mirrors.
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      # The patch branch was cut from an older main, so its merge base with the
+      # tag says nothing about what it changes. The patches are instead the
+      # commits it has that upstream main does not.
+      - name: Cherry-pick the patches onto the upstream tag
+        id: patches
+        shell: bash
+        env:
+          UPSTREAM_MAIN: refs/remotes/fork-nightly/upstream-main
+        run: |
+          set -euo pipefail
+
+          git config user.name "fork-nightly"
+          git config user.email "fork-nightly@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "main:$UPSTREAM_MAIN"
+          git fetch --no-tags upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+
+          mapfile -t commits < <(git rev-list --reverse --no-merges "${UPSTREAM_MAIN}..HEAD")
+          if [[ ${#commits[@]} -eq 0 ]]; then
+            echo "::error::${PATCH_BRANCH} has no commits outside upstream main, so there is nothing personal to build."
+            exit 1
+          fi
+          # A branch whose history upstream never had counts its whole ancestry
+          # as patches, which would try to replay thousands of commits.
+          if [[ ${#commits[@]} -gt "$MAX_PATCH_COMMITS" ]]; then
+            echo "::error::${PATCH_BRANCH} has ${#commits[@]} commits outside upstream main; a patch branch has at most ${MAX_PATCH_COMMITS}."
+            if git merge-base "${UPSTREAM_MAIN}" HEAD >/dev/null 2>&1; then
+              echo "::error::It is based on history upstream main does not share. Rebase it onto upstream main, keep only the patches, and push the branch."
+            else
+              echo "::error::It shares no history with upstream main at all. Rebase it onto upstream main and push the branch."
+            fi
+            exit 1
+          fi
+          echo "Cherry-picking ${#commits[@]} patch commit(s) onto ${TAG}."
+
+          git checkout --detach "refs/tags/${TAG}^{commit}"
+
+          for commit in "${commits[@]}"; do
+            echo "Cherry-picking ${commit}: $(git log -1 --format=%s "$commit")"
+            if git cherry-pick "$commit"; then
+              continue
+            fi
+
+            conflicted="$(git diff --name-only --diff-filter=U || true)"
+            if [[ -n "$conflicted" ]]; then
+              git cherry-pick --abort
+              {
+                printf 'conflict_files<<FILES\n%s\nFILES\n' "$conflicted"
+                printf 'conflict_commit=%s\n' "$commit"
+              } >> "$GITHUB_OUTPUT"
+              echo "::error::${PATCH_BRANCH} conflicts with upstream ${TAG}: ${conflicted//$'\n'/, }"
+              exit 1
+            fi
+
+            # An empty result means upstream already carries this change; drop
+            # it so the remaining patches still apply.
+            if [[ -e "$(git rev-parse --git-path CHERRY_PICK_HEAD)" ]] && git diff --cached --quiet HEAD; then
+              echo "::warning::${commit} is already in upstream ${TAG}; dropping it."
+              git cherry-pick --quit
+              continue
+            fi
+
+            echo "::error::Cherry-pick of ${commit} failed."
+            exit 1
+          done
+
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "subjects<<SUBJECTS"
+            for commit in "${commits[@]}"; do
+              git log -1 --format='- %h %s' "$commit"
+            done
+            echo "SUBJECTS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Report the conflicting patches
+        if: failure() && steps.patches.outputs.conflict_files != ''
+        shell: bash
+        env:
+          CONFLICT_FILES: ${{ steps.patches.outputs.conflict_files }}
+          CONFLICT_COMMIT: ${{ steps.patches.outputs.conflict_commit }}
+        run: |
+          set -euo pipefail
+
+          title="Fork nightly: patches conflict with ${TAG}"
+          body="$(mktemp)"
+          {
+            echo "Cherry-picking \`${PATCH_BRANCH}\` onto upstream \`${TAG}\` stopped at \`${CONFLICT_COMMIT}\`, so this run built nothing."
+            echo
+            echo "Conflicting files:"
+            echo
+            printf '%s\n' "$CONFLICT_FILES" | sed 's/^/- /'
+            echo
+            echo "Rebase \`${PATCH_BRANCH}\` onto \`${UPSTREAM_REPOSITORY}\` main and push it; the next scheduled run picks it up."
+          } > "$body"
+
+          existing="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 \
+            --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1 || true)"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file "$body"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
+          fi
+
+      # Upstream's own composite action from the checked-out upstream tree, so
+      # the toolchain and install match what upstream's release builds use.
+      - name: Set up Vite+ and install dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install Linux desktop build libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+          if ! command -v magick >/dev/null 2>&1 && ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get install -y imagemagick
+          fi
+
+      - name: Align package versions to the upstream version
+        run: node scripts/update-release-package-versions.ts "$VERSION"
+
+      # The fork has no Cloudflare or Clerk secrets to resolve these from. These
+      # are the public identifiers baked into official builds, not secrets, and
+      # upstream's own preview builds read them from the same file.
+      - name: Load the public T3 Connect config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=()
+          for name in CLERK_PUBLISHABLE_KEY CLERK_JWT_TEMPLATE CLERK_CLI_OAUTH_CLIENT_ID RELAY_URL; do
+            value="$(sed -n "s|^T3CODE_${name}=||p" .env.example)"
+            if [[ -z "$value" ]]; then
+              missing+=("T3CODE_${name}")
+              continue
+            fi
+            echo "T3CODE_${name}=${value}" >> "$GITHUB_ENV"
+          done
+          if (( ${#missing[@]} > 0 )); then
+            printf '::error::.env.example is missing %s\n' "${missing[*]}"
+            exit 1
+          fi
+
+      # Built here rather than inside the desktop build so the AppImage packaging
+      # reuses it, exactly as upstream's release jobs do.
+      - name: Build the resource monitor
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-unknown-linux-gnu
+
+      # Upstream builds the platform-independent bundle once and hands it to the
+      # packaging job; one job here builds and packages it.
+      - name: Build the JS bundle
+        shell: bash
+        env:
+          # Upstream reports "dev" telemetry for any repository but its own.
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: |
+          set -euo pipefail
+          # Older release refs lack build:desktop:bundle and need the full build.
+          script="$(node -p "require('./package.json').scripts['build:desktop:bundle'] ? 'build:desktop:bundle' : 'build:desktop'")"
+          echo "Running vp run $script"
+          vp run "$script"
+
+      - name: Package the AppImage
+        env:
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+        run: |
+          vp run dist:desktop:artifact \
+            --platform linux \
+            --target AppImage \
+            --arch x64 \
+            --build-version "$VERSION" \
+            --skip-build \
+            --verbose
+
+      # electron-updater resolves the manifest's file URLs against this
+      # release's assets, so a renamed asset silently breaks updates.
+      - name: Check the updater manifest names
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t images < <(ls release/*.AppImage)
+          if [[ ${#images[@]} -ne 1 ]]; then
+            printf '::error::Expected one AppImage, found %s\n' "${#images[@]}"
+            exit 1
+          fi
+          appimage="$(readlink -f "${images[0]}")"
+          manifest="$(readlink -f release/nightly-linux.yml)"
+
+          node - "$manifest" "$appimage" <<'JS'
+          // electron-updater downloads every files[].url and checks path, so both
+          // must name the asset as uploaded, exactly.
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const [manifestPath, appimagePath] = process.argv.slice(2);
+          const appimage = path.basename(appimagePath);
+          const text = fs.readFileSync(manifestPath, "utf8");
+          const urls = [...text.matchAll(/^\s*(?:-\s*)?url:\s*(\S+)\s*$/gm)].map((match) => match[1]);
+          const entry = /^path:\s*(\S+)\s*$/m.exec(text)?.[1];
+
+          if (!urls.includes(appimage)) {
+            console.error(`${path.basename(manifestPath)} lists ${urls}, not ${appimage}`);
+            process.exit(1);
+          }
+          if (entry !== undefined && entry !== appimage) {
+            console.error(`${path.basename(manifestPath)} names ${entry} as its path`);
+            process.exit(1);
+          }
+          console.log(`${path.basename(manifestPath)} lists ${urls}`);
+          JS
+
+          {
+            echo "appimage=$appimage"
+            echo "manifest=$manifest"
+          } >> "$GITHUB_OUTPUT"
+          blockmap="${appimage}.blockmap"
+          if [[ -f "$blockmap" ]]; then
+            echo "blockmap=$blockmap" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A bundle can package and still not open. This launches the shipped
+      # AppImage, like upstream's Linux release job. It only warns: a personal
+      # nightly should not stop publishing over one flaky launch.
+      - name: Launch check
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage="${{ steps.assets.outputs.appimage }}"
+          chmod +x "$appimage"
+          (cd "$RUNNER_TEMP" && "$appimage" --appimage-extract >/dev/null)
+          sudo apt-get install -y xvfb
+          xvfb-run -a node scripts/smoke-desktop-app.ts \
+            --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" \
+            --executable "$RUNNER_TEMP/squashfs-root/t3code"
+
+      # The tag names the commit this job built; it is not a branch head. A
+      # forced rebuild replaces an earlier tag for the same upstream tag.
+      - name: Push the patched commit as the nightly tag
+        shell: bash
+        run: git push --force origin "HEAD:refs/tags/${TAG}"
+
+      - name: Publish the prerelease
+        shell: bash
+        env:
+          APPIMAGE: ${{ steps.assets.outputs.appimage }}
+          MANIFEST: ${{ steps.assets.outputs.manifest }}
+          BLOCKMAP: ${{ steps.assets.outputs.blockmap }}
+          BUILT_COMMIT: ${{ steps.patches.outputs.commit }}
+          PATCH_SUBJECTS: ${{ steps.patches.outputs.subjects }}
+        run: |
+          set -euo pipefail
+
+          notes="$RUNNER_TEMP/fork-nightly-notes.md"
+          {
+            echo "Upstream [\`${TAG}\`](${UPSTREAM_URL}/releases/tag/${TAG}) rebuilt as \`${BUILT_COMMIT}\` with the patches on \`${PATCH_BRANCH}\`:"
+            echo
+            printf '%s\n' "$PATCH_SUBJECTS"
+            echo
+            echo "Linux x64 AppImage, built for this fork so its update button keeps following it."
+          } > "$notes"
+
+          title="T3 Code Nightly ${VERSION} (personal)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file "$notes" --prerelease --latest=false
+          else
+            gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease --latest=false
+          fi
+
+          assets=("$APPIMAGE" "$MANIFEST")
+          if [[ -n "${BLOCKMAP:-}" ]]; then
+            assets+=("$BLOCKMAP")
+          fi
+          gh release upload "$TAG" "${assets[@]}" --clobber
+
+      # The patched electron-updater reads this pointer before the releases atom
+      # feed, which lists the ten newest tags of any kind and so can hide a
+      # nightly. Same format as upstream's update_feed job.
+      - name: Point the update feed at this nightly
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq "{tag_name, name, body}" > nightly.json
+          if ! gh release view update-feed >/dev/null 2>&1; then
+            gh release create update-feed --prerelease --latest=false --title "Update feed" \
+              --notes "The desktop updater reads this release to find the newest nightly. Do not delete it."
+          fi
+          gh release upload update-feed nightly.json --clobber
+          gh release edit update-feed --draft=false --prerelease --latest=false
